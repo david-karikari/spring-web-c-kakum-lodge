@@ -22,13 +22,15 @@ public class BookingService {
     private final CabinRepository cabins;
     private final BookingPriceCalculator pricing;
     private final CabinLockRegistry locks;
+    private final IdempotencyRegistry idempotency;
 
-    public BookingService(BookingRepository bookings, CabinRepository cabins,
-                          BookingPriceCalculator pricing, CabinLockRegistry locks) {
+    public BookingService(BookingRepository bookings, CabinRepository cabins, BookingPriceCalculator pricing,
+                          CabinLockRegistry locks, IdempotencyRegistry idempotency) {
         this.bookings = bookings;
         this.cabins = cabins;
         this.pricing = pricing;
         this.locks = locks;
+        this.idempotency = idempotency;
     }
 
     public List<BookingResponse> list(Long cabinId) {
@@ -38,7 +40,18 @@ public class BookingService {
 
     public BookingResponse get(Long id) { return toResponse(find(id)); }
 
-    public BookingResponse create(BookingRequest r) {
+    /**
+     * Creates a booking. With an {@code idempotencyKey}, a repeated identical request replays the first
+     * result instead of creating again. The key is always locked before any cabin lock (fixed lock order).
+     */
+    public CreateBookingResult create(BookingRequest r, String idempotencyKey) {
+        if (idempotencyKey == null) {
+            return new CreateBookingResult(createBooking(r), false);
+        }
+        return idempotency.createOnce(idempotencyKey, r, () -> createBooking(r));
+    }
+
+    private BookingResponse createBooking(BookingRequest r) {
         requireCabinExists(r.cabinId());                 // unknown cabins get 404 without a lock being created
         return locks.withLock(r.cabinId(), () -> createHoldingLock(r));
     }
