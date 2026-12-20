@@ -5,6 +5,7 @@
 **Baseline:** [`docs/EXISTING_SYSTEM_ASSESSMENT.md`](EXISTING_SYSTEM_ASSESSMENT.md) (finding IDs such as **W1** refer to its §13).
 **Date:** 2026-12-19
 **Status:** **Approved** — all decisions D1–D12 (§13) approved as recommended on 2026-12-19.
+**Amendment 1 (2026-12-20) — concurrency and consistency:** A1 stale-lock-safe cancellation (§6.1, §6.4, §6.5); A2 cabin rate updates take the cabin lock (§6.1, §6.3, §6.4, new §6.9, §8.4, §10.1); A3 booking/history consistency (§6.1, §7.2, new §7.5). Supporting updates in §11.2 (T32–T37), §12 and Appendix A. **D1–D12 are unchanged.** Amendment **approved** on 2026-12-20.
 
 ---
 
@@ -263,13 +264,16 @@ For booking writes, this sequence must behave as **one indivisible step**:
 
 If any other write to the **same cabin** can happen between the read and the write, two overlapping bookings can both pass the check (baseline §7.3 #6). `ConcurrentHashMap` makes each call safe, not the sequence.
 
-Atomic operations (all in `BookingService`):
+Atomic operations:
 
 | Operation | Lock(s) held |
 | --- | --- |
-| `create` | target cabin |
-| `update` | current cabin **and** target cabin (one lock if the same) |
-| `delete` (cancel) | the booking's cabin — so it cannot interleave with an update that would resurrect it (baseline §7.3 #2) |
+| `BookingService.create` | target cabin; the cabin (and its rate) is read **inside** the lock (§8.4) |
+| `BookingService.update` | current cabin **and** target cabin (one lock if the same), acquired by read-lock-recheck-retry (§6.5) |
+| `BookingService.delete` (cancel) | the booking's **current** cabin, acquired by the same read-lock-recheck-retry procedure as update (§6.5, *Amendment A1*), so it cannot interleave with an update that would resurrect it (baseline §7.3 #2) or proceed under a stale lock |
+| `CabinService.update` | that cabin — so a rate change and a booking price calculation for the same cabin are serialised (§6.9, *Amendment A2*) |
+
+In every row, the booking-store mutation **and** its history append both happen while the lock is held (§7.5, *Amendment A3*).
 
 Reads (`list`, `get`, `history`) take **no lock**: they read immutable objects from concurrent maps and may see the state just before or just after a concurrent write, which is acceptable.
 
@@ -291,7 +295,7 @@ Reads (`list`, `get`, `history`) take **no lock**: they read immutable objects f
 - Locks are **never removed**: the map is bounded by the number of cabins ever referenced (3 seeded today). Removing them safely would itself need coordination — not worth it.
 - `lock()` (no timeout): critical sections are microseconds of in-memory work, so waiting is negligible and a timeout path (and a 503 to define) would be dead code.
 
-**Why a separate class:** it is used by both creation/update/delete in `BookingService` (and optionally by `CabinService`, §13 D5), owns one concern (lock lifecycle and ordering), and can be unit-tested for ordering and release. No interface: there is one implementation.
+**Why a separate class:** it is shared by two services — create/update/delete in `BookingService` and rate-changing updates in `CabinService` (§6.9) — owns one concern (lock lifecycle and ordering), and can be unit-tested for ordering and release. No interface: there is one implementation.
 
 ### 6.4 Scenarios
 
@@ -302,12 +306,16 @@ Reads (`list`, `get`, `history`) take **no lock**: they read immutable objects f
 | Update within the same cabin | Lock that one cabin; overlap check excludes the booking itself. |
 | Update **moving** booking from cabin A to cabin B | Lock **both** A and B (A to keep a concurrent delete/update of this booking out; B to protect the target schedule). |
 | Concurrent update and delete of the same booking | Both need the booking's cabin lock → serialised. If delete wins, update re-reads inside the lock, finds nothing → **404** (no resurrection). |
+| Delete racing an update that **moves** the booking A → B | Delete reads cabin A and locks A; the move (holding A and B) has meanwhile committed. Delete re-reads under A's lock, sees cabin B, releases A and retries with B. It can never cancel while holding only A's lock (§6.5). |
+| `PUT /api/cabins/{id}` changing the rate while a booking for that cabin is being created | Both need the cabin's lock → serialised. The booking is priced either entirely at the old rate (create first) or entirely at the new rate (rate update first) — never a mix, and never at a rate that was already replaced when the price was calculated (§6.9). |
 
 ### 6.5 Avoiding deadlock and the "moving booking" race
 
 **Deadlock:** thread 1 moves a booking A→B while thread 2 moves another B→A. If each took its "from" lock first, each would wait for the other forever. Fix: always acquire locks in **ascending cabin id** order (`TreeSet`/sorted list). With a single global order, a cycle of waits is impossible.
 
-**Stale cabin id:** `update` must know the booking's *current* cabin before it can lock it, but that can change between reading and locking. Procedure:
+**Stale cabin id:** `update` and `delete` must both know the booking's *current* cabin before they can lock it, but that can change between reading and locking. Both use the same **read-lock-recheck-retry** procedure.
+
+Update:
 
 ```
 loop:
@@ -323,7 +331,28 @@ loop:
         unlock all (reverse order)
 ```
 
-The retry can only happen if another thread moved this very booking in the tiny window between the two reads; it terminates as soon as two consecutive reads agree.
+Delete (cancel) — *Amendment A1*:
+
+```
+loop:
+    current = find(id)                         // 1. read booking + current cabin id; 404 if missing
+    lock current.cabinId                       // 2. acquire that cabin's lock
+    try:
+        latest = bookings.findById(id)         // 3. re-read under lock
+        if latest is empty           -> 404    //    cancelled meanwhile
+        if latest.cabinId != current.cabinId   // 4. moved meanwhile: stale lock
+            -> retry loop (after unlock)
+        bookings.deleteById(id)                // 5. delete active booking and
+        history.append(CANCELLED, before = latest) //  append CANCELLED event, both under the correct lock
+    finally:
+        unlock                                 // 6. always released
+```
+
+**Why this prevents cancellation under a stale lock:** a booking's `cabinId` can only change inside an update that holds **both** its old and new cabin locks. So if delete re-reads the booking *while holding cabin X's lock* and sees `cabinId == X`, no update can move it away until delete releases X — the check in step 4 and the delete in step 5 are protected by the lock that actually governs the booking. If the re-read shows a different cabin, the lock delete holds is the wrong one; it does nothing, releases it and starts again with the cabin it just observed. Without the re-check, delete could remove a booking (and write its `CANCELLED` event) while a concurrent update holding the *new* cabin's lock was overlap-checking or re-saving it — exactly the interleaving the locks are meant to exclude.
+
+The `CANCELLED` event's `before` snapshot is taken from `latest` (the re-read under the lock), not from the first unlocked read, so it records the booking as it actually was when cancelled.
+
+In both procedures, the retry can only happen if another thread moved this very booking in the tiny window between the two reads; it terminates as soon as two consecutive reads agree.
 
 **Lock ordering with idempotency:** the key lock (§6.6) is always taken **before** any cabin lock, and no code takes a key lock while holding a cabin lock. One global order → no deadlock between the two kinds of lock.
 
@@ -340,6 +369,20 @@ Every `lock()` is immediately followed by `try { … } finally { unlock(); }` so
 - Locks exist inside one JVM. Two application instances would each have their own locks and could double-book. A real deployment needs the database to enforce it (exclusion constraint on `(cabin_id, daterange)`, or `SELECT … FOR UPDATE` on the cabin row).
 - Locks are not persisted; on restart there is nothing to protect anyway (all data is in memory).
 - Fairness is not guaranteed (default non-fair `ReentrantLock`); under the expected load this is irrelevant.
+
+### 6.9 Coordinating cabin rate updates with booking pricing — *Amendment A2*
+
+**Problem:** booking creation (and re-pricing updates, D3) calculate the price while holding the cabin lock, but as originally designed `PUT /api/cabins/{id}` did not take that lock. A rate change could therefore land in the middle of a booking's lock-protected section, and "the rate current when the booking was accepted" would be ill-defined.
+
+**Design:**
+
+- `CabinService` receives `CabinLockRegistry` by constructor injection (same registry instance as `BookingService`).
+- `CabinService.update(id, request)` runs inside the lock for cabin `id`: existence check (404) → save → return, with the lock released in `finally`. Taking the lock on **every** cabin update covers every update that changes `nightlyRate`; detecting "does this change the rate?" would itself require reading the cabin under the lock, so the unconditional lock is the simpler and equally correct form.
+- `BookingService.create` and re-pricing `update` read the `Cabin` (via `cabins.findById`) **inside** the cabin lock and pass that `Cabin` object to `BookingPriceCalculator`. Because `Cabin` is immutable and a rate change replaces the stored object only while holding the same lock, the rate the calculator sees is exactly the rate that is current at the moment the price calculation executes under the lock.
+- Result: a rate update and a booking creation for the **same** cabin cannot race past each other — one completes entirely before the other starts. Different cabins are unaffected.
+- `CabinService.update` takes a single lock and never holds a key lock or a second cabin lock, so it cannot participate in a deadlock cycle (§6.5).
+
+**Unchanged:** all cabin endpoints, paths, status codes, request/response DTOs and the 404/400 behaviour of `PUT /api/cabins/{id}`. `CabinService.create`, `get`, `list` and **`delete` are not changed** — cabin deletion keeps its current behaviour and remains outside this design (D5 stands as approved; the baseline §7.3 #1 risk of a cabin being deleted during a booking create is unchanged and listed in §12).
 
 ---
 
@@ -374,7 +417,7 @@ stateDiagram-v2
 - `BookingEventType` enum: `CREATED, UPDATED, CANCELLED`.
 - `BookingEvent` record (`model` package): `Long eventId, Long bookingId, BookingEventType type, Instant occurredAt, Booking before, Booking after`. Storing whole immutable `Booking` snapshots captures **every previous value** (including the agreed price) without field-by-field diff logic. Because `Booking` is immutable, sharing the snapshot object is safe.
 - `BookingHistoryRepository` (`repository` package): `ConcurrentHashMap<Long, List<BookingEvent>>` keyed by booking id, values `CopyOnWriteArrayList` (writes are rare, reads iterate safely), event ids from an `AtomicLong`. Methods: `append(event)`, `findByBookingId(id)` returning an unmodifiable copy in insertion (chronological) order.
-- Appends happen **inside the cabin lock** in the same atomic step as the booking write, so the log order matches the order of changes for that booking.
+- Appends happen **inside the cabin lock** in the same atomic step as the booking write, so the log order matches the order of changes for that booking. See §7.5 for what "same atomic step" does and does not guarantee.
 - Timestamps from an injected `Clock` (deterministic in tests).
 
 ### 7.3 Exposure: recommend a read-only endpoint
@@ -397,6 +440,26 @@ stateDiagram-v2
 - **Soft delete (status column on `Booking`) was considered and rejected:** every existing read path would need a filter, and a missed filter would leak cancelled bookings into lists and break `listsBookings`. The separate log keeps the active-booking code paths untouched.
 - Booking ids are still allocated only by `BookingRepository`; the history store has its own event-id sequence, so seeded ids and the next id (3) are unchanged.
 - Idempotent replays write **no** event (nothing changed).
+
+### 7.5 Consistency between bookings and history — *Amendment A3*
+
+**What it is:** `BookingRepository` and `BookingHistoryRepository` are two separate in-memory maps. Writing a booking and appending its event are **two separate operations**. There is no database and no transaction: nothing makes them commit or roll back together, and nothing survives a restart.
+
+**What the design guarantees:**
+
+1. **Both writes happen while holding the relevant cabin lock(s)** (§6.1) — for create, update and cancel. No other booking write for that cabin can run between them, so other writers never interleave with a half-finished pair. (Reads take no lock and may briefly observe the booking change before its event appears; that is acceptable for a read-only history view.)
+2. **All fallible business work happens before the first write.** Validation, existence checks, overlap check, price calculation, the new `Booking`, the `before` snapshot and the event timestamp are all prepared first. The booking write and the history append are the **last two steps** in the locked section, leaving the smallest possible window between them. (For update and cancel the whole `BookingEvent` is built before the write. For create, the booking id is assigned by `BookingRepository.save`, so the `CREATED` event is built from the saved booking immediately after the save — creating a record object, which cannot fail except on `OutOfMemoryError`.)
+3. **No false success.** If the history append throws, the exception propagates out of `BookingService`. The service does **not** return a result, the controller does **not** send 201/200/204, and — for `POST` with an `Idempotency-Key` — the key is **not** recorded (§5.3 row 4), because recording happens only after the service returns successfully. The client receives an error (500; its body is Spring's default, since a catch-all handler is outside the approved scope — D8).
+4. **Locks are still released** in `finally` (§6.7), so a failed append cannot leave a cabin locked.
+
+**What it does not guarantee (stated honestly):**
+
+- There is **no rollback and no durability**. The design does not claim database-style atomicity. If the booking write succeeds and the history append then fails, the booking change **remains** in the active store without its history event: booking state and history are then **inconsistent**, and the client was told the request failed even though the booking change took effect.
+- Consequences in that rare case: a retried `POST` (with or without the same key) would most likely receive **409 overlap** against the booking that was actually created; a dispute about that booking would lack the missing event.
+- Removing this window would require explicit recovery logic (e.g. a compensating action that restores the previous booking-store state from the `before` snapshot), which itself could fail. That is **not** part of this design; it is listed as a limitation in §12 rather than introduced as unrequested scope.
+- In practice, an in-memory `CopyOnWriteArrayList.add` / `ConcurrentHashMap.computeIfAbsent` fails only on a programming error (e.g. a `null` that slipped through) or `OutOfMemoryError`. Guarantee 2 makes such errors surface before the booking write wherever possible, but cannot rule them out entirely. Tests T36–T37 (§11.2) verify the "no false success" behaviour.
+
+No transaction framework (Spring `@Transactional`, JTA) or persistence technology is introduced: with no transactional resource behind the maps, they would provide no real rollback and would only suggest guarantees that do not exist.
 
 ---
 
@@ -438,10 +501,10 @@ private BigDecimal rateFor(Cabin cabin, LocalDate night)
 
 | Event | Price |
 | --- | --- |
-| Create | Calculated from the cabin's **current** rate, inside the cabin lock (so it is the rate that existed when the booking was accepted). |
+| Create | Calculated from the cabin's **current** rate: the `Cabin` is read and priced **inside** the cabin lock, and rate updates take the same lock (§6.9), so the booking captures the rate that is current when its price calculation executes under the lock. |
 | Update changing `cabinId`, `checkIn` or `checkOut` | **Recalculated** at the current rate — it is a different stay. *(Decision D3.)* |
 | Update changing only `guests`, `guestName` or `phone` | **Kept** — the agreed price stands. |
-| Cabin rate changed via `PUT /api/cabins/{id}` | Existing bookings **unchanged** (they store their own `totalPrice`). |
+| Cabin rate changed via `PUT /api/cabins/{id}` | Existing bookings **unchanged** (they store their own `totalPrice`). The rate update holds the cabin lock, so it is ordered strictly before or after any concurrent booking pricing for that cabin (§6.9). |
 | Replay | Original response returned verbatim. |
 
 ### 8.5 Compatibility
@@ -498,7 +561,7 @@ Adding JSON fields is backward compatible for tolerant readers (the norm; existi
 | Date format | ISO `yyyy-MM-dd`. |
 | Booking lists | Only active bookings, sorted by id; `?cabinId=` filter; unknown cabin → `[]`. Cancelled bookings never appear. |
 | GET after DELETE | 404. |
-| Cabin CRUD | Unchanged (W2 left as is unless D5 approved). |
+| Cabin CRUD | Unchanged contract (W2 left as is per D5). `PUT /api/cabins/{id}` now takes the cabin lock internally (§6.9); paths, statuses and bodies are identical. |
 | Error body | `ApiError` shape and `fields` keys. |
 | Seeded data & ids | Cabins 1–3, bookings 1–2, next booking id 3, next cabin id 4. Replays and failed requests do not consume booking ids (id allocated only at `save`). |
 | Requests without `Idempotency-Key` | Accepted exactly as before. |
@@ -575,6 +638,12 @@ New tests go in **new test classes**; existing test files are not edited. Propos
 | T29 | Malformed JSON | `{bad json`, bad date `20-12-2026`, `/api/bookings/abc` | MockMvc | 400 `ApiError` with `message` |
 | T30 | Regression | Existing 14 tests | as-is | all green, unmodified |
 | T31 | Regression gaps | GET cabin by id 200/404; PUT/DELETE unknown ids → 404; `?cabinId=99` → `[]` | MockMvc | as baseline §5 |
+| T32 | Delete vs move (A1) | Concurrent DELETE of a booking and PUT moving it A → B, repeated | Service | DELETE either cancels it (exactly one `CANCELLED` event whose `before` shows the cabin it was really in) or the PUT gets 404; booking never left active after a 204; no deadlock |
+| T33 | Delete retry (A1) | Lock registry/test hook moves the booking between delete's first read and lock acquisition | Unit/service | delete releases the stale lock, retries, cancels under the new cabin's lock |
+| T34 | Rate vs create (A2) | Concurrent `PUT /api/cabins/{id}` (900.00 → 1000.00) and booking creates on that cabin, repeated | Service | every booking's `totalPrice` = nights × 900.00 **or** nights × 1000.00 — never anything else |
+| T35 | Cabin contract (A2) | `PUT /api/cabins/{id}` after the change | MockMvc | same statuses and body as before (existing `updatesACabin` still green) |
+| T36 | No false success (A3) | `BookingService` built with a `BookingHistoryRepository` test subclass whose `append` throws | Service | exception propagates; no `BookingResponse` returned; cabin lock released (a following create on that cabin completes) |
+| T37 | No false success with key (A3) | Same failing history store, `POST` with `Idempotency-Key` | Service | key **not** recorded; documents the known inconsistency (booking present, no event) as the expected limitation |
 
 Concurrency tests use a `CountDownLatch` so all threads start together, assert on **final state** (counts in the store), not on timing, and are repeated (e.g. `@RepeatedTest(20)`) to make a race likely to surface if the locking were missing.
 
@@ -594,6 +663,10 @@ Concurrency tests use a `CountDownLatch` so all threads start together, assert o
 | Re-price on date/cabin change | Price always matches the stay | Guest could dispute a changed price — history keeps the old one |
 | No interfaces | Less indirection, easier to read and defend | Swapping to a database later means editing the concrete repositories (acceptable, small) |
 | Everything in memory | Matches existing system | No durability, no multi-instance guarantees — stated, not hidden |
+| Delete uses read-lock-recheck-retry (A1) | Cancellation always runs under the lock that governs the booking | Small retry loop in `delete`; same pattern as update |
+| Cabin update takes the cabin lock (A2) | Rate changes and booking pricing for a cabin are strictly ordered | `CabinService` gains one constructor dependency; a cabin PUT briefly waits behind an in-progress booking write for that cabin |
+| Booking write + history append under one lock, no rollback (A3) | Simple; no fake transactional guarantees | If the append fails after the booking write, booking state and history stay **inconsistent** and the client sees an error although the change took effect; no compensating action is designed |
+| Cabin delete still unlocked (D5 unchanged) | No change to approved scope | A cabin deleted during a booking create can still leave an orphan booking (baseline §7.3 #1, W2) |
 
 ---
 
@@ -671,6 +744,8 @@ classDiagram
     BookingService --> CabinLockRegistry
     BookingService --> IdempotencyRegistry
     BookingService --> BookingPriceCalculator
+    CabinService --> CabinRepository
+    CabinService --> CabinLockRegistry
     BookingRepository --> Booking
     BookingHistoryRepository --> BookingEvent
 ```
@@ -683,6 +758,7 @@ classDiagram
 | `BookingService` | locking, overlap check, pricing, history, idempotency, `history(id)`; constructor gains new collaborators (constructor injection) |
 | `BookingController` | optional `@RequestHeader("Idempotency-Key")` on POST; `Idempotent-Replayed` header on replay; `GET /{id}/history`. To know whether to add the replay header, `create` returns a small nested record `BookingService.CreateResult(BookingResponse booking, boolean replayed)` |
 | `GlobalExceptionHandler` | + 409, + malformed JSON, + type mismatch handlers |
-| `CabinService`, `CabinController`, `CabinRepository`, cabin DTOs | **no change** (unless D5) |
+| `CabinService` | constructor gains `CabinLockRegistry`; `update` runs under the cabin lock (§6.9). `create`, `get`, `list`, `delete` unchanged |
+| `CabinController`, `CabinRepository`, cabin DTOs | **no change** |
 | `pom.xml`, `application.properties` | **no change** |
 | Existing tests | **no change** |
