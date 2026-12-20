@@ -762,3 +762,20 @@ classDiagram
 | `CabinController`, `CabinRepository`, cabin DTOs | **no change** |
 | `pom.xml`, `application.properties` | **no change** |
 | Existing tests | **no change** |
+
+### Appendix B — Phase 2 implementation notes (2026-12-20)
+
+Implemented on branch `phase-2-booking-api`. D1–D12 and amendments A1–A3 are implemented as approved. Where the design left detail open, the implementation chose:
+
+| Topic | Design wording | As implemented | Why |
+| --- | --- | --- | --- |
+| Create result type | nested `BookingService.CreateResult` | top-level record `service.CreateBookingResult(booking, replayed)` | shared by `BookingService`, `IdempotencyRegistry` and `BookingController`; a nested type would make the registry depend on the service |
+| Per-key coordination | "the entry's lock" | the entry object's monitor (`synchronized (entry)`) | one private object, one critical section: `synchronized` is the simplest correct form; key is still always taken before any cabin lock |
+| Lock map bound | locks never removed (§6.3) | cabin existence is checked **before** locking (and re-checked under the lock) in booking create/update and `CabinService.update` | stops arbitrary client-supplied cabin ids from creating locks, so the map stays bounded by real cabins |
+| Domain helpers | — | `Booking.getNights()`, `withId(..)`, `isSameStayAs(..)` | keep the nights rule, id assignment and the D3 re-price test in one place |
+| Event construction (A3) | event prepared before the write | for update/cancel the snapshots and timestamp are prepared first; the repository builds the `BookingEvent` record (assigning its id) inside `append` | event ids come from the history repository's own sequence |
+| Cabin OpenAPI | Appendix A: `CabinController` no change | annotations only: real 201/204/404 statuses documented (fixes W10); behaviour unchanged | the generated contract was wrong for cabins too |
+| Concurrent duplicate DELETE | — | now one 204 and one 404 (re-read under the lock) instead of possibly two 204s | consequence of A1; sequential behaviour unchanged |
+| Unexpected errors | D8 deferred | still Spring's default 500 body | as approved |
+
+Verification: see the Phase 2 report — full suite 384 test runs (14 original unchanged), concurrency suites repeated, and mutation checks showing the concurrency tests fail when locking or the A1 re-check is removed.

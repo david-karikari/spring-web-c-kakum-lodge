@@ -8,6 +8,7 @@ import com.kakum.lodge.exception.NotFoundException;
 import com.kakum.lodge.model.Booking;
 import com.kakum.lodge.model.BookingEvent;
 import com.kakum.lodge.model.BookingEventType;
+import com.kakum.lodge.model.Cabin;
 import com.kakum.lodge.repository.BookingHistoryRepository;
 import com.kakum.lodge.repository.BookingRepository;
 import com.kakum.lodge.repository.CabinRepository;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.Timeout;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -292,7 +294,7 @@ class BookingServiceConcurrencyTest {
         CompletableFuture<?>[] rateUpdate = new CompletableFuture<?>[1];
         pricing = new BookingPriceCalculator() {
             @Override
-            public BigDecimal priceFor(com.kakum.lodge.model.Cabin cabin, LocalDate checkIn, LocalDate checkOut) {
+            public BigDecimal priceFor(Cabin cabin, LocalDate checkIn, LocalDate checkOut) {
                 // While this booking is being priced, someone changes cabin 3's rate.
                 rateUpdate[0] = CompletableFuture.runAsync(() -> cabinService.update(3L,
                         new CabinRequest("Forest Family", 6, new BigDecimal("1500.00"))));
@@ -333,7 +335,7 @@ class BookingServiceConcurrencyTest {
     void aFailedHistoryAppendIsNeverReportedAsSuccess() {
         history = new BookingHistoryRepository() {
             @Override
-            public BookingEvent append(Long bookingId, BookingEventType type, java.time.Instant occurredAt,
+            public BookingEvent append(Long bookingId, BookingEventType type, Instant occurredAt,
                                        Booking before, Booking after) {
                 throw new IllegalStateException("history store failure");
             }
@@ -357,7 +359,7 @@ class BookingServiceConcurrencyTest {
     void aFailedHistoryAppendDoesNotRecordTheIdempotencyKey() {
         history = new BookingHistoryRepository() {
             @Override
-            public BookingEvent append(Long bookingId, BookingEventType type, java.time.Instant occurredAt,
+            public BookingEvent append(Long bookingId, BookingEventType type, Instant occurredAt,
                                        Booking before, Booking after) {
                 throw new IllegalStateException("history store failure");
             }
