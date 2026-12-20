@@ -3,6 +3,7 @@ package com.kakum.lodge.repository;
 import com.kakum.lodge.model.Booking;
 import org.springframework.stereotype.Repository;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.List;
@@ -18,8 +19,12 @@ public class BookingRepository {
     private final AtomicLong sequence = new AtomicLong();
 
     public BookingRepository() {
-        save(new Booking(null, 2L, LocalDate.of(2026, 12, 20), LocalDate.of(2026, 12, 23), 3, "Efua Sarpong", "0246677889"));
-        save(new Booking(null, 1L, LocalDate.of(2026, 12, 27), LocalDate.of(2026, 12, 29), 2, "Kwame Owusu", "0201234567"));
+        // Seed prices are the agreed totals at the seeded cabins' rates (BookingPriceCalculatorTest checks them):
+        // booking 1 = 3 nights x 900.00 (Riverside), booking 2 = 2 nights x 650.00 (Canopy).
+        save(new Booking(null, 2L, LocalDate.of(2026, 12, 20), LocalDate.of(2026, 12, 23), 3, "Efua Sarpong", "0246677889",
+                new BigDecimal("2700.00")));
+        save(new Booking(null, 1L, LocalDate.of(2026, 12, 27), LocalDate.of(2026, 12, 29), 2, "Kwame Owusu", "0201234567",
+                new BigDecimal("1300.00")));
     }
 
     public List<Booking> findAll() {
@@ -33,10 +38,8 @@ public class BookingRepository {
     public Optional<Booking> findById(Long id) { return Optional.ofNullable(store.get(id)); }
 
     public Booking save(Booking b) {
-        Long id = b.getId() != null ? b.getId() : sequence.incrementAndGet();
-        Booking saved = new Booking(id, b.getCabinId(), b.getCheckIn(), b.getCheckOut(),
-                b.getGuests(), b.getGuestName(), b.getPhone());
-        store.put(id, saved);
+        Booking saved = b.getId() != null ? b : b.withId(sequence.incrementAndGet());
+        store.put(saved.getId(), saved);
         return saved;
     }
 

@@ -11,7 +11,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class BookingOverlapTest {
 
     private final Booking existing = new Booking(1L, 2L,
-            LocalDate.parse("2026-12-20"), LocalDate.parse("2026-12-23"), 2, "Guest", "0200000000");
+            LocalDate.parse("2026-12-20"), LocalDate.parse("2026-12-23"), 2, "Guest", "0200000000", null);
 
     @ParameterizedTest(name = "{0} → {1}: overlaps={2}")
     @CsvSource({
@@ -33,7 +33,7 @@ class BookingOverlapTest {
     @ParameterizedTest(name = "symmetric for {0} → {1}")
     @CsvSource({"2026-12-21, 2026-12-22", "2026-12-23, 2026-12-25", "2026-12-18, 2026-12-26"})
     void isSymmetric(LocalDate checkIn, LocalDate checkOut) {
-        Booking other = new Booking(2L, 2L, checkIn, checkOut, 1, "Other", "0200000001");
+        Booking other = new Booking(2L, 2L, checkIn, checkOut, 1, "Other", "0200000001", null);
 
         assertThat(existing.overlaps(other.getCheckIn(), other.getCheckOut()))
                 .isEqualTo(other.overlaps(existing.getCheckIn(), existing.getCheckOut()));

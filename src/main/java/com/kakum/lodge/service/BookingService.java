@@ -6,10 +6,12 @@ import com.kakum.lodge.exception.BadRequestException;
 import com.kakum.lodge.exception.ConflictException;
 import com.kakum.lodge.exception.NotFoundException;
 import com.kakum.lodge.model.Booking;
+import com.kakum.lodge.model.Cabin;
 import com.kakum.lodge.repository.BookingRepository;
 import com.kakum.lodge.repository.CabinRepository;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 @Service
@@ -17,10 +19,12 @@ public class BookingService {
 
     private final BookingRepository bookings;
     private final CabinRepository cabins;
+    private final BookingPriceCalculator pricing;
 
-    public BookingService(BookingRepository bookings, CabinRepository cabins) {
+    public BookingService(BookingRepository bookings, CabinRepository cabins, BookingPriceCalculator pricing) {
         this.bookings = bookings;
         this.cabins = cabins;
+        this.pricing = pricing;
     }
 
     public List<BookingResponse> list(Long cabinId) {
@@ -31,19 +35,24 @@ public class BookingService {
     public BookingResponse get(Long id) { return toResponse(find(id)); }
 
     public BookingResponse create(BookingRequest r) {
-        checkRequest(r);
+        Cabin cabin = findCabin(r.cabinId());
+        requireValidDates(r);
         requireNoOverlap(r, null);
-        Booking saved = bookings.save(new Booking(null, r.cabinId(), r.checkIn(), r.checkOut(),
-                r.guests(), r.guestName(), r.phone()));
+        BigDecimal price = pricing.priceFor(cabin, r.checkIn(), r.checkOut());
+        Booking saved = bookings.save(toBooking(null, r, price));
         return toResponse(saved);
     }
 
     public BookingResponse update(Long id, BookingRequest r) {
-        find(id);
-        checkRequest(r);
+        Booking current = find(id);
+        Cabin cabin = findCabin(r.cabinId());
+        requireValidDates(r);
         requireNoOverlap(r, id);
-        Booking saved = bookings.save(new Booking(id, r.cabinId(), r.checkIn(), r.checkOut(),
-                r.guests(), r.guestName(), r.phone()));
+        Booking changed = toBooking(id, r, null);
+        BigDecimal price = changed.isSameStayAs(current)
+                ? current.getTotalPrice()                                   // guest details only: price stands
+                : pricing.priceFor(cabin, r.checkIn(), r.checkOut());       // different stay: re-price (D3)
+        Booking saved = bookings.save(toBooking(id, r, price));
         return toResponse(saved);
     }
 
@@ -52,10 +61,11 @@ public class BookingService {
         bookings.deleteById(id);
     }
 
-    private void checkRequest(BookingRequest r) {
-        if (!cabins.existsById(r.cabinId())) {
-            throw new NotFoundException("Cabin " + r.cabinId() + " not found");
-        }
+    private Cabin findCabin(Long cabinId) {
+        return cabins.findById(cabinId).orElseThrow(() -> new NotFoundException("Cabin " + cabinId + " not found"));
+    }
+
+    private static void requireValidDates(BookingRequest r) {
         if (!r.checkOut().isAfter(r.checkIn())) {
             throw new BadRequestException("Check-out must be after check-in");
         }
@@ -81,8 +91,12 @@ public class BookingService {
         return bookings.findById(id).orElseThrow(() -> new NotFoundException("Booking " + id + " not found"));
     }
 
+    private static Booking toBooking(Long id, BookingRequest r, BigDecimal totalPrice) {
+        return new Booking(id, r.cabinId(), r.checkIn(), r.checkOut(), r.guests(), r.guestName(), r.phone(), totalPrice);
+    }
+
     static BookingResponse toResponse(Booking b) {
         return new BookingResponse(b.getId(), b.getCabinId(), b.getCheckIn(), b.getCheckOut(),
-                b.getGuests(), b.getGuestName(), b.getPhone());
+                b.getGuests(), b.getGuestName(), b.getPhone(), b.getNights(), b.getTotalPrice());
     }
 }
