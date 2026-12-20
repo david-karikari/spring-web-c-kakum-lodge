@@ -29,4 +29,13 @@ public class Booking {
     public int getGuests() { return guests; }
     public String getGuestName() { return guestName; }
     public String getPhone() { return phone; }
+
+    /**
+     * Whether this stay shares at least one night with the stay {@code [otherCheckIn, otherCheckOut)}.
+     * Stays are half-open intervals: the check-out day is not a night of the stay, so a stay ending
+     * on the day another begins does not overlap it.
+     */
+    public boolean overlaps(LocalDate otherCheckIn, LocalDate otherCheckOut) {
+        return checkIn.isBefore(otherCheckOut) && otherCheckIn.isBefore(checkOut);
+    }
 }

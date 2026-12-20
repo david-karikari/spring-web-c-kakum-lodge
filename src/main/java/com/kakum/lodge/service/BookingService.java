@@ -3,6 +3,7 @@ package com.kakum.lodge.service;
 import com.kakum.lodge.dto.BookingRequest;
 import com.kakum.lodge.dto.BookingResponse;
 import com.kakum.lodge.exception.BadRequestException;
+import com.kakum.lodge.exception.ConflictException;
 import com.kakum.lodge.exception.NotFoundException;
 import com.kakum.lodge.model.Booking;
 import com.kakum.lodge.repository.BookingRepository;
@@ -31,6 +32,7 @@ public class BookingService {
 
     public BookingResponse create(BookingRequest r) {
         checkRequest(r);
+        requireNoOverlap(r, null);
         Booking saved = bookings.save(new Booking(null, r.cabinId(), r.checkIn(), r.checkOut(),
                 r.guests(), r.guestName(), r.phone()));
         return toResponse(saved);
@@ -39,6 +41,7 @@ public class BookingService {
     public BookingResponse update(Long id, BookingRequest r) {
         find(id);
         checkRequest(r);
+        requireNoOverlap(r, id);
         Booking saved = bookings.save(new Booking(id, r.cabinId(), r.checkIn(), r.checkOut(),
                 r.guests(), r.guestName(), r.phone()));
         return toResponse(saved);
@@ -56,6 +59,22 @@ public class BookingService {
         if (!r.checkOut().isAfter(r.checkIn())) {
             throw new BadRequestException("Check-out must be after check-in");
         }
+    }
+
+    /**
+     * Rejects the requested stay if it shares a night with another active booking for the same cabin.
+     * {@code excludedBookingId} is the booking being updated (so it never conflicts with itself), or null.
+     * The message names only the clashing dates, never the other guest's details.
+     */
+    private void requireNoOverlap(BookingRequest r, Long excludedBookingId) {
+        bookings.findByCabinId(r.cabinId()).stream()
+                .filter(existing -> !existing.getId().equals(excludedBookingId))
+                .filter(existing -> existing.overlaps(r.checkIn(), r.checkOut()))
+                .findFirst()
+                .ifPresent(existing -> {
+                    throw new ConflictException("Cabin " + r.cabinId() + " is already booked from "
+                            + existing.getCheckIn() + " to " + existing.getCheckOut());
+                });
     }
 
     private Booking find(Long id) {
