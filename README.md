@@ -33,9 +33,13 @@ The API description is at `http://localhost:8080/swagger-ui.html`.
 | DELETE | `/api/cabins/{id}` | Remove a cabin |
 | GET | `/api/bookings` | List bookings (optional `?cabinId=`) |
 | GET | `/api/bookings/{id}` | Fetch one booking |
-| POST | `/api/bookings` | Make a booking |
+| POST | `/api/bookings` | Make a booking (optional `Idempotency-Key` header makes retries safe) |
 | PUT | `/api/bookings/{id}` | Change a booking |
 | DELETE | `/api/bookings/{id}` | Cancel a booking |
+| GET | `/api/bookings/{id}/history` | A booking's change history, including after cancellation |
+
+Overlapping bookings for the same cabin are refused with `409 Conflict`; a stay may start on the
+day another ends. See [`docs/API_DESIGN.md`](docs/API_DESIGN.md) for the full contract.
 
 The front desk depends on these endpoints, and the existing tests describe how they
 behave today. Both must still hold when you are done.
