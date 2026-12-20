@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 
 @Service
 public class BookingService {
@@ -20,11 +21,14 @@ public class BookingService {
     private final BookingRepository bookings;
     private final CabinRepository cabins;
     private final BookingPriceCalculator pricing;
+    private final CabinLockRegistry locks;
 
-    public BookingService(BookingRepository bookings, CabinRepository cabins, BookingPriceCalculator pricing) {
+    public BookingService(BookingRepository bookings, CabinRepository cabins,
+                          BookingPriceCalculator pricing, CabinLockRegistry locks) {
         this.bookings = bookings;
         this.cabins = cabins;
         this.pricing = pricing;
+        this.locks = locks;
     }
 
     public List<BookingResponse> list(Long cabinId) {
@@ -35,7 +39,42 @@ public class BookingService {
     public BookingResponse get(Long id) { return toResponse(find(id)); }
 
     public BookingResponse create(BookingRequest r) {
-        Cabin cabin = findCabin(r.cabinId());
+        requireCabinExists(r.cabinId());                 // unknown cabins get 404 without a lock being created
+        return locks.withLock(r.cabinId(), () -> createHoldingLock(r));
+    }
+
+    /**
+     * Updates a booking while holding the locks of both its current cabin and its target cabin.
+     * Read-lock-recheck-retry: the current cabin is only known after reading the booking, and a concurrent
+     * update may move the booking between that read and acquiring the lock. So the booking is re-read under
+     * the lock; if it is no longer in the cabin we locked, the locks are released and we start again.
+     */
+    public BookingResponse update(Long id, BookingRequest r) {
+        while (true) {
+            Booking current = find(id);
+            requireCabinExists(r.cabinId());
+            Long lockedCabinId = current.getCabinId();
+            Optional<BookingResponse> updated = locks.withLocks(List.of(lockedCabinId, r.cabinId()),
+                    () -> updateHoldingLocks(id, lockedCabinId, r));
+            if (updated.isPresent()) {
+                return updated.get();
+            }
+        }
+    }
+
+    /** Cancels a booking under the lock of the cabin it is in, using the same read-lock-recheck-retry as update. */
+    public void delete(Long id) {
+        while (true) {
+            Long lockedCabinId = find(id).getCabinId();
+            boolean cancelled = locks.withLock(lockedCabinId, () -> cancelHoldingLock(id, lockedCabinId));
+            if (cancelled) {
+                return;
+            }
+        }
+    }
+
+    private BookingResponse createHoldingLock(BookingRequest r) {
+        Cabin cabin = findCabin(r.cabinId());            // read under the lock: the rate current right now
         requireValidDates(r);
         requireNoOverlap(r, null);
         BigDecimal price = pricing.priceFor(cabin, r.checkIn(), r.checkOut());
@@ -43,22 +82,37 @@ public class BookingService {
         return toResponse(saved);
     }
 
-    public BookingResponse update(Long id, BookingRequest r) {
-        Booking current = find(id);
+    /** @return the updated booking, or empty if the booking moved to another cabin before we locked (retry). */
+    private Optional<BookingResponse> updateHoldingLocks(Long id, Long lockedCabinId, BookingRequest r) {
+        Booking current = find(id);                      // re-read under the lock; 404 if cancelled meanwhile
+        if (!current.getCabinId().equals(lockedCabinId)) {
+            return Optional.empty();
+        }
         Cabin cabin = findCabin(r.cabinId());
         requireValidDates(r);
         requireNoOverlap(r, id);
-        Booking changed = toBooking(id, r, null);
-        BigDecimal price = changed.isSameStayAs(current)
+        Booking requested = toBooking(id, r, null);
+        BigDecimal price = requested.isSameStayAs(current)
                 ? current.getTotalPrice()                                   // guest details only: price stands
                 : pricing.priceFor(cabin, r.checkIn(), r.checkOut());       // different stay: re-price (D3)
         Booking saved = bookings.save(toBooking(id, r, price));
-        return toResponse(saved);
+        return Optional.of(toResponse(saved));
     }
 
-    public void delete(Long id) {
-        find(id);
+    /** @return true once cancelled, or false if the booking moved to another cabin before we locked (retry). */
+    private boolean cancelHoldingLock(Long id, Long lockedCabinId) {
+        Booking current = find(id);                      // re-read under the lock; 404 if cancelled meanwhile
+        if (!current.getCabinId().equals(lockedCabinId)) {
+            return false;
+        }
         bookings.deleteById(id);
+        return true;
+    }
+
+    private void requireCabinExists(Long cabinId) {
+        if (!cabins.existsById(cabinId)) {
+            throw new NotFoundException("Cabin " + cabinId + " not found");
+        }
     }
 
     private Cabin findCabin(Long cabinId) {

@@ -13,8 +13,12 @@ import java.util.List;
 public class CabinService {
 
     private final CabinRepository cabins;
+    private final CabinLockRegistry locks;
 
-    public CabinService(CabinRepository cabins) { this.cabins = cabins; }
+    public CabinService(CabinRepository cabins, CabinLockRegistry locks) {
+        this.cabins = cabins;
+        this.locks = locks;
+    }
 
     public List<CabinResponse> list() { return cabins.findAll().stream().map(CabinService::toResponse).toList(); }
 
@@ -24,9 +28,16 @@ public class CabinService {
         return toResponse(cabins.save(new Cabin(null, r.name(), r.sleeps(), r.nightlyRate())));
     }
 
+    /**
+     * Replaces a cabin while holding the same cabin lock that booking writes use, so a rate change and
+     * the pricing of a booking for this cabin happen one after the other, never interleaved.
+     */
     public CabinResponse update(Long id, CabinRequest r) {
-        find(id);
-        return toResponse(cabins.save(new Cabin(id, r.name(), r.sleeps(), r.nightlyRate())));
+        find(id);                                        // unknown cabins get 404 without a lock being created
+        return locks.withLock(id, () -> {
+            find(id);
+            return toResponse(cabins.save(new Cabin(id, r.name(), r.sleeps(), r.nightlyRate())));
+        });
     }
 
     public void delete(Long id) {
